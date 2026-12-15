@@ -1,0 +1,47 @@
+# Copy to terraform.tfvars (gitignored — never commit real secrets / this file
+# with real values). Placeholders only in this committed example.
+#
+#   cp infra/terraform/terraform.tfvars.example infra/terraform/terraform.tfvars
+#
+# Real secret values are supplied at apply time via TF_VAR_* env vars
+# (GitHub Secrets in Sub-atividade 4), never via a committed file:
+#   TF_VAR_external_database_url, TF_VAR_jwt_secret, TF_VAR_db_password
+
+gcp_project_id = "your-gcp-project-id"
+gcp_region     = "southamerica-east1"
+gcp_zone       = "southamerica-east1-a"
+
+project_name = "servicedesk"
+environment  = "dev"
+
+artifact_registry_repository = "servicedesk"
+backend_service_name         = "servicedesk-backend"
+frontend_service_name        = "servicedesk-frontend"
+
+# Empty = Artifact Registry URL created by this module + image_tag;
+# Sub-atividade 4 (deploy.yml) fills these (or pushes the tags).
+backend_image  = ""
+frontend_image = ""
+image_tag      = "latest"
+
+# Scale-to-zero with a hard cap of 1 instance per service (demo cost).
+cloud_run_max_instance_count = 1
+
+# Fase 3 default: external PostgreSQL via Secret Manager (zero DB cost).
+enable_managed_db = false
+# external_database_url = "" # sensitive: supply via TF_VAR_external_database_url
+# jwt_secret = ""            # sensitive: supply via TF_VAR_jwt_secret
+
+# Managed DB path (only used when enable_managed_db = true):
+# db_name           = "servicedesk"
+# db_username       = "servicedeskadmin"
+# db_password = "" # sensitive, required only if enable_managed_db=true
+# db_tier                      = "db-f1-micro"
+# db_deletion_protection       = false
+
+# Placeholder until the first apply exposes the backend Cloud Run URI:
+# uptime_check_host = "<backend-cloud-run-host-without-https>"
+
+# labels = {
+#   environment = "dev"
+# }
