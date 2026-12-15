@@ -1,0 +1,79 @@
+# Dependencies
+node_modules/
+**/node_modules/
+
+# Build outputs
+dist/
+build/
+*.dll
+*.exe
+*.pdb
+bin/
+obj/
+**/bin/
+**/obj/
+*.nupkg
+
+# IDE
+.vscode/
+.idea/
+.vs/
+*.swp
+*.swo
+*.user
+*.suo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Environment files (never commit real secrets; .env.example is intentionally committed)
+.env
+.env.local
+.env.*.local
+!.env.example
+
+# Docker
+.docker/
+
+# Terraform / GCP
+# Note: .terraform.lock.hcl is intentionally committed (provider reproducibility).
+**/.terraform/
+.terraform/
+**/*.tfstate
+**/*.tfstate.*
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfvars.json
+!terraform.tfvars.example
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+crash.log
+crash.*.log
+
+# GCP credentials / secrets (never commit)
+*.pem
+*service-account*.json
+gcp-service-account*.json
+*-key.json
+key.json
+credentials.json
+application_default_credentials.json
+.gcloud/
+**/.gcloud/
+
+# Logs
+*.log
+logs/
+
+# Test coverage
+coverage/
+**/TestResults/
+
+# Temporary files
+tmp/
+temp/
+*.tmp
