@@ -39,3 +39,13 @@
 **Decisões:** WIF preferida com fallback `GCP_SA_KEY` documentado (padrão AWS OIDC/chaves das Fases 1-2 adaptado ao GCP); backend e frontend como imagens distintas no **mesmo** repo Artifact Registry `servicedesk` (sem repo novo e sem alterar o Terraform); deploy builda o frontend depois do backend para embutir a URL real do Cloud Run em `VITE_API_BASE_URL`; `infra-apply` só aplica o plano salvo quando o input `apply=true`.
 
 **Pendências:** Nenhuma pendência aberta da Fase 3 no código. Bootstrap GCP (projeto, APIs, WIF/SA, bucket de state, Secrets/Variables) e o primeiro apply/deploy real são decisão do Waldemar — pendência externa/decisão, não código pendente.
+
+## 2026-12-15 — Encerramento da Fase 3 GCP: CI verde no GitHub
+
+**Contexto:** Revisão final do orquestrador após a Sub-atividade 4, antes de declarar a Fase 3 concluída.
+
+**O que foi feito:** `gh run list`/`gh run view` do `ci.yml` (run 49592070762) acompanhado até a conclusão — jobs Backend (.NET 8, 35s), Frontend (10s), Terraform fmt+validate (10s) e Docker images build-only (41s) todos verdes, run `completed/success` em 2m11s.
+
+**Decisões:** Registrado como entrada separada (append-only) porque o CI verde é evidência posterior à Sub-4, não parte dela; nenhuma correção de código foi necessária.
+
+**Pendências:** Nenhuma no código. Bootstrap GCP e primeiro apply real = decisão do Waldemar (ver `infra-docs/DECISOES-PENDENTES.md`).
