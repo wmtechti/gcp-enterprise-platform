@@ -1,0 +1,214 @@
+name: Deploy (GCP Cloud Run + Artifact Registry)
+
+# Builds backend + frontend images, pushes both to Artifact Registry and
+# points the two Cloud Run services at the new images, then smoke-tests
+# GET /health on the backend service.
+#
+# Artifact Registry: the Terraform (Sub-atividade 3) creates ONE Docker
+# repository (var.artifact_registry_repository, default "servicedesk" —
+# output artifact_registry_repository_id). Both images live in that same
+# repository as different image names, mirroring main.tf's image
+# construction:
+#   <region>-docker.pkg.dev/<project>/<repo>/servicedesk-backend:<tag>
+#   <region>-docker.pkg.dev/<project>/<repo>/servicedesk-frontend:<tag>
+# No second repository is needed (unlike the Fase 2 AWS ECR frontend-repo
+# caveat); the Terraform was deliberately not changed for this.
+#
+# Cloud Run services (created by Terraform, names from outputs.tf):
+#   backend:  vars.GCP_CLOUD_RUN_BACKEND_SERVICE  (default servicedesk-backend, port 8080)
+#   frontend: vars.GCP_CLOUD_RUN_FRONTEND_SERVICE (default servicedesk-frontend, port 80)
+# `gcloud run deploy --image ...` on an existing (Terraform-managed)
+# service updates only the image/resources flags given here — the
+# Secret Manager env refs (ConnectionStrings__DefaultConnection,
+# Jwt__Secret), service account and scaling stay as Terraform set them.
+# Precondition: infra-apply.yml has run at least once.
+#
+# GCP auth — Workload Identity Federation preferred (see README):
+#   Preferred: vars.GCP_WORKLOAD_IDENTITY_PROVIDER +
+#              vars.GCP_SERVICE_ACCOUNT (id-token: write).
+#   Fallback:  secrets.GCP_SA_KEY (service account JSON key) when the
+#              WIF vars are empty. Configure only one method.
+#
+# Variables used (non-secret — see README "GitHub Secrets e Variables"):
+#   GCP_PROJECT_ID, GCP_REGION (default southamerica-east1),
+#   GCP_ARTIFACT_REGISTRY_REPOSITORY (default servicedesk),
+#   GCP_CLOUD_RUN_BACKEND_SERVICE, GCP_CLOUD_RUN_FRONTEND_SERVICE,
+#   VITE_API_BASE_URL (optional override; when empty the frontend is
+#   built against the backend Cloud Run URL resolved after its deploy —
+#   terraform output backend_url).
+#
+# Secrets used: GCP_SA_KEY (fallback auth only).
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Image tag to build/push (empty = short commit SHA; tag push uses the tag name)"
+        type: string
+        required: false
+        default: ""
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Build, push to Artifact Registry and deploy to Cloud Run
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    environment: production
+    env:
+      GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+      GCP_REGION: ${{ vars.GCP_REGION || 'southamerica-east1' }}
+      GCP_ARTIFACT_REGISTRY_REPOSITORY: ${{ vars.GCP_ARTIFACT_REGISTRY_REPOSITORY || 'servicedesk' }}
+      GCP_CLOUD_RUN_BACKEND_SERVICE: ${{ vars.GCP_CLOUD_RUN_BACKEND_SERVICE || 'servicedesk-backend' }}
+      GCP_CLOUD_RUN_FRONTEND_SERVICE: ${{ vars.GCP_CLOUD_RUN_FRONTEND_SERVICE || 'servicedesk-frontend' }}
+      VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # workflow_dispatch input wins; a tag push uses the tag name (v0.1.0);
+      # otherwise the short commit SHA keeps tags immutable-ish per commit.
+      - name: Resolve image tag and require GCP vars
+        id: tag
+        run: |
+          if [ -z "${GCP_PROJECT_ID}" ]; then
+            echo "::error::vars.GCP_PROJECT_ID is empty — set it from the Terraform/bootstrap project id before deploying."
+            exit 1
+          fi
+          TAG="${{ inputs.image_tag }}"
+          if [ -z "${TAG}" ] && [ "${{ github.ref_type }}" = "tag" ]; then
+            TAG="${{ github.ref_name }}"
+          fi
+          if [ -z "${TAG}" ]; then
+            TAG="$(echo "${{ github.sha }}" | cut -c1-7)"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "IMAGE_TAG=${TAG}" >> "$GITHUB_ENV"
+          echo "Image tag: ${TAG}"
+
+      # Workload Identity Federation preferred; SA JSON key as fallback.
+      - name: Authenticate to GCP (Workload Identity Federation)
+        if: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER != '' && vars.GCP_SERVICE_ACCOUNT != '' }}
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+
+      - name: Authenticate to GCP (fallback service account key)
+        if: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER == '' || vars.GCP_SERVICE_ACCOUNT == '' }}
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Setup gcloud
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ env.GCP_PROJECT_ID }}
+
+      - name: Configure Docker for Artifact Registry
+        run: gcloud auth configure-docker "${GCP_REGION}-docker.pkg.dev" --quiet
+
+      - name: Setup Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push backend image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          file: ./backend/Dockerfile
+          push: true
+          tags: |
+            ${{ env.GCP_REGION }}-docker.pkg.dev/${{ env.GCP_PROJECT_ID }}/${{ env.GCP_ARTIFACT_REGISTRY_REPOSITORY }}/servicedesk-backend:${{ steps.tag.outputs.tag }}
+            ${{ env.GCP_REGION }}-docker.pkg.dev/${{ env.GCP_PROJECT_ID }}/${{ env.GCP_ARTIFACT_REGISTRY_REPOSITORY }}/servicedesk-backend:latest
+
+      # Backend first: the frontend build bakes VITE_API_BASE_URL in, and
+      # the backend Cloud Run URL is only known once it is deployed
+      # (unless vars.VITE_API_BASE_URL is already set from the outputs).
+      - name: Deploy backend to Cloud Run
+        run: |
+          gcloud run deploy "${GCP_CLOUD_RUN_BACKEND_SERVICE}" \
+            --image "${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT_ID}/${GCP_ARTIFACT_REGISTRY_REPOSITORY}/servicedesk-backend:${IMAGE_TAG}" \
+            --region "${GCP_REGION}" \
+            --port 8080 \
+            --cpu 1 \
+            --memory 512Mi \
+            --min-instances 0 \
+            --max-instances 1 \
+            --quiet
+
+      - name: Resolve backend URL for the frontend build
+        id: backend-url
+        run: |
+          URL="$(gcloud run services describe "${GCP_CLOUD_RUN_BACKEND_SERVICE}" \
+            --region "${GCP_REGION}" \
+            --format='value(status.url)')"
+          if [ -z "${URL}" ]; then
+            echo "::error::Could not resolve the backend Cloud Run URL (status.url empty)."
+            exit 1
+          fi
+          echo "url=${URL}" >> "$GITHUB_OUTPUT"
+          echo "Backend URL: ${URL}"
+          echo "BACKEND_URL=${URL}" >> "$GITHUB_ENV"
+
+      # VITE_API_BASE_URL is baked into the JS at build time (build-arg in
+      # the frontend Dockerfile). vars.VITE_API_BASE_URL wins when set;
+      # otherwise use the backend Cloud Run URL resolved above (never
+      # localhost for a public deploy).
+      - name: Build and push frontend image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./frontend
+          file: ./frontend/Dockerfile
+          push: true
+          build-args: |
+            VITE_API_BASE_URL=${{ env.VITE_API_BASE_URL || steps.backend-url.outputs.url }}
+          tags: |
+            ${{ env.GCP_REGION }}-docker.pkg.dev/${{ env.GCP_PROJECT_ID }}/${{ env.GCP_ARTIFACT_REGISTRY_REPOSITORY }}/servicedesk-frontend:${{ steps.tag.outputs.tag }}
+            ${{ env.GCP_REGION }}-docker.pkg.dev/${{ env.GCP_PROJECT_ID }}/${{ env.GCP_ARTIFACT_REGISTRY_REPOSITORY }}/servicedesk-frontend:latest
+
+      - name: Deploy frontend to Cloud Run
+        run: |
+          gcloud run deploy "${GCP_CLOUD_RUN_FRONTEND_SERVICE}" \
+            --image "${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT_ID}/${GCP_ARTIFACT_REGISTRY_REPOSITORY}/servicedesk-frontend:${IMAGE_TAG}" \
+            --region "${GCP_REGION}" \
+            --port 80 \
+            --cpu 1 \
+            --memory 256Mi \
+            --min-instances 0 \
+            --max-instances 1 \
+            --quiet
+
+      - name: Smoke test /health
+        run: |
+          URL="${BACKEND_URL%/}/health"
+          echo "Polling ${URL} (up to ~2 min)..."
+          for i in $(seq 1 12); do
+            if curl -sf "${URL}" > /dev/null; then
+              echo "/health OK on attempt ${i}: ${URL}"
+              exit 0
+            fi
+            echo "attempt ${i}: not ready yet"
+            sleep 10
+          done
+          echo "::error::/health did not return 200 after ~2 minutes: ${URL} (check Cloud Run logs for ${GCP_CLOUD_RUN_BACKEND_SERVICE})."
+          exit 1
+
+      - name: Summary
+        run: |
+          {
+            echo "## Deploy (GCP Cloud Run)"
+            echo ""
+            echo "- Backend image: \`${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT_ID}/${GCP_ARTIFACT_REGISTRY_REPOSITORY}/servicedesk-backend:${IMAGE_TAG}\`"
+            echo "- Frontend image: \`${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT_ID}/${GCP_ARTIFACT_REGISTRY_REPOSITORY}/servicedesk-frontend:${IMAGE_TAG}\`"
+            echo "- Services: \`${GCP_CLOUD_RUN_BACKEND_SERVICE}\` (backend) and \`${GCP_CLOUD_RUN_FRONTEND_SERVICE}\` (frontend) in \`${GCP_REGION}\`"
+            echo "- Backend URL: \`${BACKEND_URL}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,154 @@
+name: Infra Apply (Terraform GCP)
+
+# Manual-only workflow. Never runs on push/tag.
+#
+# PREREQUISITE (one-time bootstrap, see README "Bootstrap GCP"):
+#   The GCS state bucket must exist BEFORE the first run, because the
+#   Terraform backend in infra/terraform/main.tf is a *partial* gcs
+#   backend (empty block). This workflow supplies it via -backend-config
+#   from the GitHub Variable TFSTATE_BUCKET (non-secret). If TFSTATE_BUCKET
+#   is empty, init falls back to -backend=false (local/ephemeral state;
+#   good for a first validation plan, NOT for a real shared apply).
+#
+# GCP auth — Workload Identity Federation preferred (see README):
+#   Preferred: vars.GCP_WORKLOAD_IDENTITY_PROVIDER +
+#              vars.GCP_SERVICE_ACCOUNT (id-token: write).
+#   Fallback:  secrets.GCP_SA_KEY (service account JSON key) when the
+#              WIF vars are empty. Configure only one method.
+#
+# Secrets used (see README "GitHub Secrets e Variables" for the exact list):
+#   GCP_SA_KEY                   fallback auth only (SA JSON key)
+#   TF_VAR_external_database_url used when enable_managed_db=false
+#   TF_VAR_jwt_secret            JWT signing secret
+#   TF_VAR_db_password           used when enable_managed_db=true
+#
+# Variables used (non-secret):
+#   GCP_PROJECT_ID, GCP_REGION (default southamerica-east1),
+#   GCP_WORKLOAD_IDENTITY_PROVIDER, GCP_SERVICE_ACCOUNT,
+#   TFSTATE_BUCKET (optional GCS state bucket),
+#   TF_VAR_uptime_check_host (optional; default example.com = placeholder
+#   until the first apply exposes the backend Cloud Run URI).
+
+on:
+  workflow_dispatch:
+    inputs:
+      enable_managed_db:
+        description: "Create managed Cloud SQL PostgreSQL 16 (true) or use external DB via Secret Manager (false)"
+        type: boolean
+        required: true
+        default: false
+      apply:
+        description: "Run terraform apply after planning (false = plan only)"
+        type: boolean
+        required: true
+        default: false
+      region:
+        description: "GCP region (leave empty to use vars.GCP_REGION / default southamerica-east1)"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: infra-apply
+  cancel-in-progress: false
+
+jobs:
+  terraform:
+    name: Terraform plan/apply (GCP)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: production
+    env:
+      GCP_REGION: ${{ inputs.region || vars.GCP_REGION || 'southamerica-east1' }}
+      TF_VAR_gcp_project_id: ${{ vars.GCP_PROJECT_ID }}
+      TF_VAR_gcp_region: ${{ inputs.region || vars.GCP_REGION || 'southamerica-east1' }}
+      TF_VAR_enable_managed_db: ${{ inputs.enable_managed_db }}
+      TF_VAR_external_database_url: ${{ secrets.TF_VAR_external_database_url }}
+      TF_VAR_jwt_secret: ${{ secrets.TF_VAR_jwt_secret }}
+      TF_VAR_db_password: ${{ secrets.TF_VAR_db_password }}
+      TF_VAR_uptime_check_host: ${{ vars.TF_VAR_uptime_check_host || 'example.com' }}
+      WORKING_DIR: infra/terraform
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.8"
+
+      - name: Require GCP_PROJECT_ID var
+        run: |
+          if [ -z "${TF_VAR_gcp_project_id}" ]; then
+            echo "::error::vars.GCP_PROJECT_ID is empty — set it (Settings > Secrets and variables > Actions > Variables) before applying."
+            exit 1
+          fi
+
+      # Workload Identity Federation preferred; SA JSON key as fallback.
+      - name: Authenticate to GCP (Workload Identity Federation)
+        if: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER != '' && vars.GCP_SERVICE_ACCOUNT != '' }}
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+
+      - name: Authenticate to GCP (fallback service account key)
+        if: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER == '' || vars.GCP_SERVICE_ACCOUNT == '' }}
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Terraform fmt check
+        working-directory: ${{ env.WORKING_DIR }}
+        run: terraform fmt -check -diff
+
+      # Partial backend: supply the GCS bucket from repo variables when set.
+      - name: Terraform init (remote state, GCS)
+        if: ${{ vars.TFSTATE_BUCKET != '' }}
+        working-directory: ${{ env.WORKING_DIR }}
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=${{ vars.TFSTATE_BUCKET }}"
+
+      - name: Terraform init (no backend — TFSTATE_BUCKET not set)
+        if: ${{ vars.TFSTATE_BUCKET == '' }}
+        working-directory: ${{ env.WORKING_DIR }}
+        run: |
+          echo "::warning::vars.TFSTATE_BUCKET is empty — using -backend=false (ephemeral state). Set TFSTATE_BUCKET before a real shared apply."
+          terraform init -backend=false -input=false
+
+      - name: Terraform validate
+        working-directory: ${{ env.WORKING_DIR }}
+        run: terraform validate
+
+      - name: Terraform plan
+        working-directory: ${{ env.WORKING_DIR }}
+        run: terraform plan -input=false -out=tfplan
+
+      - name: Upload plan artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan
+          path: infra/terraform/tfplan
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Terraform apply
+        if: ${{ inputs.apply }}
+        working-directory: ${{ env.WORKING_DIR }}
+        run: terraform apply -input=false tfplan
+
+      - name: Summary
+        if: ${{ inputs.apply }}
+        working-directory: ${{ env.WORKING_DIR }}
+        run: |
+          {
+            echo "## Infra Apply (GCP)"
+            echo ""
+            echo "- Region: \`${GCP_REGION}\` · enable_managed_db: \`${TF_VAR_enable_managed_db}\`"
+            echo "- Outputs (run \`terraform output\` for the full list):"
+            terraform output -json | python3 -c "import json,sys; [print(f'  - {k} = {v.get(chr(118)+chr(97)+chr(108)+chr(117)+chr(101))}') for k,v in sorted(json.load(sys.stdin).items())]"
+          } >> "$GITHUB_STEP_SUMMARY"

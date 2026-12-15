@@ -29,3 +29,13 @@
 **Decisões:** `enable_managed_db=false` por padrão (custo mínimo): Cloud Run usa `external_database_url` do Secret Manager, sem Cloud SQL; valores reais só via `TF_VAR_*`/fora do repo; backend roda com service account dedicada mínima; região default `southamerica-east1` (coerente com `.env.example`); `project_id` placeholder `your-gcp-project-id`.
 
 **Pendências:** Sub-atividade 4 — GitHub Actions+README. Nenhum `plan`/`apply` real foi executado (sem credenciais/autorização); bootstrap GCP (projeto, bucket de state, secrets reais) depende de decisão do Waldemar.
+
+## 2026-12-15 — Sub-atividade 4: GitHub Actions + README (Fase 3 GCP)
+
+**Contexto:** Fechamento da Fase 3 GCP em `wmtechti/gcp-enterprise-platform`, adaptando o padrão validado das Fases 1 (Azure) e 2 (AWS) aos nomes reais deste repo (variáveis/outputs de `infra/terraform/`, `.env.example`, um único repositório Artifact Registry) — sem tocar no Terraform validado na Sub-3.
+
+**O que foi feito:** Criados os quatro workflows (`.github/workflows/ci.yml` com jobs backend/frontend/docker/terraform sem credencial GCP; `infra-apply.yml` e `infra-destroy.yml` manuais com auth Workload Identity Federation preferida e fallback de chave SA, estado GCS via `TFSTATE_BUCKET`; `deploy.yml` manual/tag `v*` com build+push ao Artifact Registry e `gcloud run deploy` nos dois Cloud Run services) e o `README.md` completo da Fase 3 (escopo/contexto no padrão do portfólio, diagrama Mermaid, comparativo Azure×AWS×GCP, instruções locais/Terraform, bootstrap GCP e tabelas exatas de Secrets/Variables). YAMLs validados localmente por `yaml.safe_load` (após corrigir um `:` não-quoted em nome de step); nenhum apply/deploy GCP real executado.
+
+**Decisões:** WIF preferida com fallback `GCP_SA_KEY` documentado (padrão AWS OIDC/chaves das Fases 1-2 adaptado ao GCP); backend e frontend como imagens distintas no **mesmo** repo Artifact Registry `servicedesk` (sem repo novo e sem alterar o Terraform); deploy builda o frontend depois do backend para embutir a URL real do Cloud Run em `VITE_API_BASE_URL`; `infra-apply` só aplica o plano salvo quando o input `apply=true`.
+
+**Pendências:** Nenhuma pendência aberta da Fase 3 no código. Bootstrap GCP (projeto, APIs, WIF/SA, bucket de state, Secrets/Variables) e o primeiro apply/deploy real são decisão do Waldemar — pendência externa/decisão, não código pendente.
